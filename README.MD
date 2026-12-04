@@ -113,3 +113,8 @@ For setup and run instructions, see the [depth estimation README](bebop_depth_es
 ## 5. CBF offline exercise
 
 For extracting data from a rosbag, see the [CBF offline README](cbf_offline/README.md).
+
+## 6. 2D depth-cloud exercise
+
+For plotting the live 2D obstacle cloud in Matplotlib and the student CBF task, see the
+[depth-cloud exercise README](cbf_depth_exercise/README.md).
