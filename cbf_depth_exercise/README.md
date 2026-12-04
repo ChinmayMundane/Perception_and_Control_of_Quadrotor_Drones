@@ -4,7 +4,10 @@ Hover the drone facing a box. Use the estimated 2D obstacle cloud to implement y
 
 ## 1. Start perception
 
-Start the Bebop driver using the [main instructions](../README.MD#2-usage-instructions), then set up and run the [depth estimator](../bebop_depth_estimation/README.md). It publishes `/bebop/depth/points_2d` in `base_link`.
+First pull the latest commit. (To do it you just have to go to base repo [for eg: cd bebop_drone_ws/src] and then just type "git pull" on terminal and enter)
+
+
+Start the Bebop driver using the [main instructions](../README.MD#2-usage-instructions) (specifically section2.2), then set up and run the [depth estimator](../bebop_depth_estimation/README.md) (most of you have already done it so just run 3rd section of depth estimation readme). It publishes `/bebop/depth/points_2d` in `base_link`.
 
 Keep manual landing available. In a terminal with ROS and the workspace sourced, take off and hover facing the box:
 
@@ -45,7 +48,7 @@ Create your own script, using the supplied plotter as a starting point:
 2. Define a goal relative to the drone, beyond the box. For example, use `(2, 0)` only if the box is closer than 2 m. The goal moves with the drone; this is a hovering sanity check.
 3. Calculate a nominal goal-seeking velocity and implement your CBF based on this point cloud.
 4. On the **same plot**, show the cloud, drone origin, goal and both velocity arrows starting at `(0, 0)`.
-5. You see the below visualization to see what how would ur cbf implementation looks like.
+5. You can see the visualization given below to see how would your cbf implementation should looks like.
 
 
 PS: Your script should visualize velocities only, without sending drone commands as this is just sanity check for your cbf implementation.
