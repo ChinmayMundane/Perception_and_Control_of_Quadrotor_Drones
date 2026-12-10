@@ -18,9 +18,13 @@
   <arg name="depth_topic" default="/bebop/depth/image"/>
   <arg name="input_size" default="518"/>
   <arg name="num_threads" default="4"/>
-  <arg name="max_rate" default="5.0"/>
+  <arg name="max_rate" default="30.0"/>
   <arg name="max_age" default="1.0"/>
   <arg name="tf_timeout" default="0.05"/>
+  <!-- With fixed alignment disabled: opt-in camera TF hold; zero requires exact TF. -->
+  <arg name="camera_tf_max_age" default="0.0"/>
+  <!-- Fixed alignment assumption: camera aligned to body, zero mounting offset, no camera TF. -->
+  <arg name="assume_camera_aligned" default="true"/>
   <arg name="pixel_stride" default="4"/>
   <arg name="max_points" default="2000"/>
   <arg name="min_depth" default="0.1"/>
@@ -54,6 +58,8 @@
     <param name="max_rate" value="$(arg max_rate)"/>
     <param name="max_age" value="$(arg max_age)"/>
     <param name="tf_timeout" value="$(arg tf_timeout)"/>
+    <param name="camera_tf_max_age" value="$(arg camera_tf_max_age)"/>
+    <param name="assume_camera_aligned" value="$(arg assume_camera_aligned)"/>
     <param name="pixel_stride" value="$(arg pixel_stride)"/>
     <param name="max_points" value="$(arg max_points)"/>
     <param name="min_depth" value="$(arg min_depth)"/>

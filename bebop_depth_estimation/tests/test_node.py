@@ -26,6 +26,8 @@ def fixture_node():
     node = node_module.DepthCloudNode.__new__(node_module.DepthCloudNode)
     node.bridge = CvBridge()
     node.target_frame, node.rectified, node.compressed = 'base_link', False, False
+    node.camera_tf_max_age = 0.0
+    node.assume_camera_aligned = False
     node.max_age, node.tf_timeout, node.stride, node.max_points = 1.0, 0.05, 1, 100
     node.depth_options = {}
     node.publish_2d, node.body_frame, node.planar_frame = True, 'base_link', 'base_link'
@@ -167,3 +169,106 @@ def test_empty_planar_band_does_not_publish_fake_free_space():
     node.process(image, info, time.monotonic())
     node.planar_pub.publish.assert_not_called()
     node.cloud_pub.publish.assert_called_once()
+
+
+def test_bounded_camera_hold_does_not_wait_and_preserves_capture_time():
+    node, image, info = fixture_node()
+    node.camera_tf_max_age = 0.25
+    latest = node.tf_buffer.lookup_transform.return_value
+    latest.header.stamp = rospy.Time(99, 900000000)
+    node.tf_buffer.lookup_transform.side_effect = [
+        tf2_ros.ExtrapolationException('Awaiting next joint sample'), latest]
+    node.process(image, info, time.monotonic())
+    calls = node.tf_buffer.lookup_transform.call_args_list
+    assert calls[0].args[2:] == (image.header.stamp, rospy.Duration(0))
+    assert calls[1].args[2:] == (rospy.Time(), rospy.Duration(0))
+    assert node.planar_pub.publish.call_args[0][0].header.stamp == image.header.stamp
+    assert node.camera_tf_hold_seconds == pytest.approx(0.1)
+    cloud = node.cloud_pub.publish.call_args[0][0]
+    points = np.array(list(point_cloud2.read_points(cloud, field_names=('x', 'y', 'z'))))
+    np.testing.assert_allclose(points[4], [2.1, 0, 0], atol=1e-6)
+
+
+@pytest.mark.parametrize('stamp', [rospy.Time(99, 700000000), rospy.Time(100, 10000000), rospy.Time()])
+def test_camera_hold_rejects_stale_future_or_unknown_tf(stamp):
+    node, image, info = fixture_node()
+    node.camera_tf_max_age = 0.25
+    latest = node.tf_buffer.lookup_transform.return_value
+    latest.header.stamp = stamp
+    node.tf_buffer.lookup_transform.side_effect = [
+        tf2_ros.ExtrapolationException('No exact TF'), latest]
+    with pytest.raises(tf2_ros.ExtrapolationException):
+        node.process(image, info, time.monotonic())
+    node.cloud_pub.publish.assert_not_called()
+    node.planar_pub.publish.assert_not_called()
+
+
+def test_camera_hold_never_applies_to_world_transforms():
+    node, image, info = fixture_node()
+    node.camera_tf_max_age = 0.25
+    node.planar_frame = 'odom'
+    camera_tf = node.tf_buffer.lookup_transform.return_value
+    node.tf_buffer.lookup_transform.side_effect = [
+        camera_tf, tf2_ros.ExtrapolationException('No world TF at image stamp')]
+    with pytest.raises(tf2_ros.ExtrapolationException):
+        node.process(image, info, time.monotonic())
+    calls = node.tf_buffer.lookup_transform.call_args_list
+    assert len(calls) == 2
+    assert calls[1].args == ('odom', 'base_link', image.header.stamp, rospy.Duration(node.tf_timeout))
+    node.planar_pub.publish.assert_not_called()
+
+
+def test_exact_mode_keeps_existing_wait_and_never_uses_latest():
+    node, image, info = fixture_node()
+    node.tf_buffer.lookup_transform.side_effect = tf2_ros.ExtrapolationException('No exact TF')
+    with pytest.raises(tf2_ros.ExtrapolationException):
+        node.process(image, info, time.monotonic())
+    assert node.tf_buffer.lookup_transform.call_count == 1
+    assert node.tf_buffer.lookup_transform.call_args.args[2:] == (image.header.stamp, rospy.Duration(node.tf_timeout))
+
+
+def test_fixed_alignment_uses_no_camera_tf_and_zero_offset():
+    node, image, info = fixture_node()
+    node.assume_camera_aligned = True
+    node.tf_buffer.lookup_transform.side_effect = AssertionError('Camera TF must not be queried')
+    node.process(image, info, time.monotonic())
+    node.tf_buffer.lookup_transform.assert_not_called()
+    cloud = node.cloud_pub.publish.call_args[0][0]
+    points = np.array(list(point_cloud2.read_points(cloud, field_names=('x', 'y', 'z'))))
+    # Centre pixel forward; optical upper-left maps to forward, left, up.
+    np.testing.assert_allclose(points[4], [2, 0, 0], atol=1e-6)
+    np.testing.assert_allclose(points[0], [2, 1, 1], atol=1e-6)
+    planar = node.planar_pub.publish.call_args[0][0]
+    assert planar.header.stamp == image.header.stamp
+    assert planar.header.frame_id == 'base_link'
+    xyz = np.array(list(point_cloud2.read_points(planar, field_names=('x', 'y', 'z'))))
+    np.testing.assert_allclose(xyz[:, 0], 2)
+    np.testing.assert_allclose(xyz[:, 2], 0)
+
+
+def test_fixed_alignment_still_requires_exact_world_tf():
+    node, image, info = fixture_node()
+    node.assume_camera_aligned = True
+    node.planar_frame = 'odom'
+    node.tf_buffer.lookup_transform.side_effect = tf2_ros.ExtrapolationException('Missing world TF')
+    with pytest.raises(tf2_ros.ExtrapolationException):
+        node.process(image, info, time.monotonic())
+    node.tf_buffer.lookup_transform.assert_called_once_with(
+        'odom', 'base_link', image.header.stamp, rospy.Duration(node.tf_timeout))
+    node.planar_pub.publish.assert_not_called()
+
+
+def test_fixed_alignment_3d_global_cloud_uses_body_to_world_tf():
+    node, image, info = fixture_node()
+    node.assume_camera_aligned = True
+    node.target_frame = 'odom'
+    world_tf = TransformStamped()
+    world_tf.transform.translation.x = 10
+    world_tf.transform.rotation.w = 1
+    node.tf_buffer.lookup_transform.return_value = world_tf
+    node.process(image, info, time.monotonic())
+    node.tf_buffer.lookup_transform.assert_called_once_with(
+        'odom', 'base_link', image.header.stamp, rospy.Duration(node.tf_timeout))
+    cloud = node.cloud_pub.publish.call_args[0][0]
+    xyz = np.array(list(point_cloud2.read_points(cloud, field_names=('x', 'y', 'z'))))
+    np.testing.assert_allclose(xyz[4], [12, 0, 0])

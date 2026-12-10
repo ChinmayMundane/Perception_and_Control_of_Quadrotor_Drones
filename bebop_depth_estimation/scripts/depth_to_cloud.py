@@ -43,9 +43,12 @@ class DepthCloudNode:
         self.target_frame = rospy.get_param('~target_frame', 'base_link').lstrip('/')
         self.rectified = rospy.get_param('~image_rectified', False)
         self.compressed = rospy.get_param('~compressed', False)
-        self.rate = float(rospy.get_param('~max_rate', 5.0))
+        self.rate = float(rospy.get_param('~max_rate', 30.0))
         self.max_age = float(rospy.get_param('~max_age', 1.0))
         self.tf_timeout = float(rospy.get_param('~tf_timeout', 0.05))
+        # When fixed alignment is disabled, zero hold age requires exact camera TF.
+        self.camera_tf_max_age = float(rospy.get_param('~camera_tf_max_age', 0.0))
+        self.assume_camera_aligned = rospy.get_param('~assume_camera_aligned', True)
         self.stride = int(rospy.get_param('~pixel_stride', 4))
         self.max_points = int(rospy.get_param('~max_points', 2000))
         self.publish_2d = rospy.get_param('~publish_2d', True)
@@ -64,8 +67,8 @@ class DepthCloudNode:
             offset=float(rospy.get_param('~depth_offset', 0.0)),
             min_depth=float(rospy.get_param('~min_depth', 0.1)),
             max_depth=float(rospy.get_param('~max_depth', 10.0)))
-        if (not np.isfinite([self.rate, self.max_age, self.tf_timeout]).all()
-                or min(self.rate, self.max_age) <= 0 or self.tf_timeout < 0
+        if (not np.isfinite([self.rate, self.max_age, self.tf_timeout, self.camera_tf_max_age]).all()
+                or min(self.rate, self.max_age) <= 0 or min(self.tf_timeout, self.camera_tf_max_age) < 0
                 or self.stride < 1 or self.max_points < 1):
             raise ValueError('Invalid rate, age, TF timeout, stride or point limit')
         filter_depth(np.ones((1, 1)), **self.depth_options)
@@ -95,6 +98,12 @@ class DepthCloudNode:
             self.on_image, queue_size=1, buff_size=2**24, tcp_nodelay=True)
         rospy.loginfo('Depth ready on %s; waiting for images, calibration and TF to %s',
                       self.model.device, self.target_frame or 'the optical frame')
+        if self.assume_camera_aligned:
+            rospy.logwarn('Fixed camera alignment enabled: zero mounting offset and no pan/tilt; '
+                          'camera TF is bypassed. Use only when this alignment assumption holds.')
+        elif self.camera_tf_max_age > 0:
+            rospy.logwarn('Camera TF sample-and-hold enabled: up to %.3f s camera orientation lag; '
+                          'world/odom TF remains timestamp-exact.', self.camera_tf_max_age)
         rospy.logwarn('Monocular depth is estimated geometry; validate scale and latency before CBF use.')
 
     def on_info(self, msg):
@@ -113,13 +122,36 @@ class DepthCloudNode:
         return (-0.05 <= age <= self.max_age
                 and time.monotonic() - received <= self.max_age)
 
-    def points_in_frame(self, points, source, target, stamp):
+    def points_in_frame(self, points, source, target, stamp, allow_camera_hold=False):
         if source == target:
             return points
         started = time.monotonic()
         try:
-            transform = self.tf_buffer.lookup_transform(
-                target, source, stamp, rospy.Duration(self.tf_timeout)).transform
+            if allow_camera_hold and target == self.body_frame and self.assume_camera_aligned:
+                # Optical (right, down, forward) -> body (forward, left, up).
+                # Equivalent to an already aligned LaserScan with identity extrinsics.
+                return np.column_stack((points[:, 2], -points[:, 0], -points[:, 1])).astype(np.float32)
+            hold_allowed = (allow_camera_hold and target == self.body_frame
+                            and self.camera_tf_max_age > 0)
+            # Never wait for the next gimbal update in sample-and-hold mode.
+            timeout = 0.0 if hold_allowed else self.tf_timeout
+            try:
+                sample = self.tf_buffer.lookup_transform(
+                    target, source, stamp, rospy.Duration(timeout))
+            except tf2_ros.ExtrapolationException:
+                if not hold_allowed:
+                    raise
+                sample = self.tf_buffer.lookup_transform(
+                    target, source, rospy.Time(), rospy.Duration(0))
+                lag = (stamp - sample.header.stamp).to_sec()
+                if sample.header.stamp == rospy.Time() or not 0 <= lag <= self.camera_tf_max_age:
+                    raise tf2_ros.ExtrapolationException(
+                        'Latest camera TF lag %.3f s is outside [0, %.3f] s' %
+                        (lag, self.camera_tf_max_age))
+                self.camera_tf_hold_seconds = max(self.camera_tf_hold_seconds, lag)
+                rospy.logwarn_throttle(5, 'Using bounded camera TF hold (%.3f s); '
+                                       'camera orientation is approximate', lag)
+            transform = sample.transform
             t, q = transform.translation, transform.rotation
             return transform_points(points, [t.x, t.y, t.z], [q.x, q.y, q.z, q.w])
         finally:
@@ -141,6 +173,7 @@ class DepthCloudNode:
         rgb = undistort_rgb(rgb, info, matrix, self.rectified)
         start = time.monotonic()
         self.frame_transform_seconds = 0.0
+        self.camera_tf_hold_seconds = 0.0
         depth = filter_depth(self.model.predict(rgb), **self.depth_options)
         inference_seconds = time.monotonic() - start
         # Do not cap the 3D cloud before selecting the planar height band: nearby
@@ -154,7 +187,8 @@ class DepthCloudNode:
         planar_cloud = None
         body_points = None
         if self.publish_2d:
-            body_points = self.points_in_frame(points, frame, self.body_frame, msg.header.stamp)
+            body_points = self.points_in_frame(
+                points, frame, self.body_frame, msg.header.stamp, allow_camera_hold=True)
             planar = select_planar_obstacles(body_points, **self.planar_options)
             if len(planar):
                 planar = self.points_in_frame(
@@ -163,8 +197,17 @@ class DepthCloudNode:
                 planar_cloud = cloud_message(planar, msg.header.stamp, self.planar_frame)
             else:
                 rospy.logwarn_throttle(5, 'No valid depth in planar height band; suppressing 2D cloud')
-        cloud_points = (body_points if body_points is not None and cloud_frame == self.body_frame
-                        else self.points_in_frame(points, frame, cloud_frame, msg.header.stamp))
+        if self.assume_camera_aligned and cloud_frame not in (frame, self.body_frame):
+            if body_points is None:
+                body_points = self.points_in_frame(
+                    points, frame, self.body_frame, msg.header.stamp, allow_camera_hold=True)
+            # Even in fixed-camera mode, global motion requires image-time body TF.
+            cloud_points = self.points_in_frame(
+                body_points, self.body_frame, cloud_frame, msg.header.stamp)
+        else:
+            cloud_points = (body_points if body_points is not None and cloud_frame == self.body_frame
+                            else self.points_in_frame(points, frame, cloud_frame, msg.header.stamp,
+                                                      allow_camera_hold=(cloud_frame == self.body_frame)))
         if len(cloud_points) > self.max_points:
             ranges = np.einsum('ij,ij->i', cloud_points, cloud_points)
             keep = np.argpartition(ranges, self.max_points - 1)[:self.max_points]
@@ -181,9 +224,10 @@ class DepthCloudNode:
             self.planar_pub.publish(planar_cloud)
         rospy.loginfo_throttle(
             5, 'Depth (%s): %.3f s processing [inference %.3f s, transforms %.3f s], '
-            '%.3f s image age, %d points', self.model.device, time.monotonic() - start,
+            '%.3f s image age, %d points, camera TF hold %.3f s', self.model.device, time.monotonic() - start,
             inference_seconds, self.frame_transform_seconds,
-            (rospy.Time.now() - msg.header.stamp).to_sec(), len(cloud_points))
+            (rospy.Time.now() - msg.header.stamp).to_sec(), len(cloud_points),
+            self.camera_tf_hold_seconds)
 
     def run(self):
         next_start = 0.0
