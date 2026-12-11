@@ -16,7 +16,8 @@ from std_msgs.msg import Header
 from bebop_depth_estimation.geometry import (
     camera_matrix, depth_to_points, filter_depth, select_planar_obstacles,
     transform_points, undistort_rgb)
-from bebop_depth_estimation.inference import MetricDepth
+from bebop_depth_estimation.inference import MetricDepth, select_device
+from bebop_depth_estimation.runtime import configure_cpu_threads, profile
 
 
 def cloud_message(points, stamp, frame):
@@ -35,6 +36,11 @@ def cloud_message(points, stamp, frame):
 
 class DepthCloudNode:
     def __init__(self):
+        # Avoid OpenCV workers competing with PyTorch's inference thread pool.
+        opencv_threads = int(rospy.get_param('~opencv_threads', 1))
+        if opencv_threads < 1:
+            raise ValueError('opencv_threads must be positive')
+        cv2.setNumThreads(opencv_threads)
         self.bridge = CvBridge()
         self.lock = threading.Lock()
         self.ready = threading.Event()
@@ -43,7 +49,20 @@ class DepthCloudNode:
         self.target_frame = rospy.get_param('~target_frame', 'base_link').lstrip('/')
         self.rectified = rospy.get_param('~image_rectified', False)
         self.compressed = rospy.get_param('~compressed', False)
-        self.rate = float(rospy.get_param('~max_rate', 30.0))
+        import torch
+        requested_device = rospy.get_param('~device', 'auto')
+        resolved_device = select_device(torch, requested_device)
+        self.input_size, self.rate = profile(
+            resolved_device.type, rospy.get_param('~input_size', 'auto'),
+            rospy.get_param('~max_rate', 'auto'))
+        self.num_threads = int(rospy.get_param('~num_threads', 4))
+        selected_cores = []
+        if resolved_device.type == 'cpu':
+            self.num_threads, selected_cores = configure_cpu_threads(
+                self.num_threads, rospy.get_param('~cpu_affinity', 'auto'))
+        rospy.loginfo('Depth profile: %s, input %d, max %.1f Hz, %d threads, CPU cores %s',
+                      resolved_device.type, self.input_size, self.rate, self.num_threads,
+                      selected_cores or 'scheduler default')
         self.max_age = float(rospy.get_param('~max_age', 1.0))
         self.tf_timeout = float(rospy.get_param('~tf_timeout', 0.05))
         # When fixed alignment is disabled, zero hold age requires exact camera TF.
@@ -81,11 +100,10 @@ class DepthCloudNode:
         self.planar_pub = (rospy.Publisher(
             rospy.get_param('~planar_topic', '/bebop/depth/points_2d'), PointCloud2, queue_size=1)
             if self.publish_2d else None)
-        requested_device = rospy.get_param('~device', 'auto')
         rospy.loginfo('Loading Depth Anything V2 metric (device=%s)...', requested_device)
         self.model = MetricDepth(
-            rospy.get_param('~model_path'), int(rospy.get_param('~input_size', 518)),
-            int(rospy.get_param('~num_threads', 4)), device=requested_device)
+            rospy.get_param('~model_path'), self.input_size,
+            self.num_threads, device=resolved_device.type)
         if requested_device == 'auto' and self.model.device.type == 'cpu':
             rospy.loginfo('CUDA unavailable in this environment; auto selected CPU. '
                           'GPU use requires CUDA-enabled PyTorch and an NVIDIA driver.')

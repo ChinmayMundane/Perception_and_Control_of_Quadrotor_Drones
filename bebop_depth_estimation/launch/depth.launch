@@ -16,9 +16,11 @@
   <arg name="angle_bin_degrees" default="1.0"/>
   <arg name="max_planar_points" default="720"/>
   <arg name="depth_topic" default="/bebop/depth/image"/>
-  <arg name="input_size" default="518"/>
+  <arg name="input_size" default="auto"/>
   <arg name="num_threads" default="4"/>
-  <arg name="max_rate" default="30.0"/>
+  <arg name="cpu_affinity" default="auto"/>
+  <arg name="opencv_threads" default="1"/>
+  <arg name="max_rate" default="auto"/>
   <arg name="max_age" default="1.0"/>
   <arg name="tf_timeout" default="0.05"/>
   <!-- With fixed alignment disabled: opt-in camera TF hold; zero requires exact TF. -->
@@ -31,11 +33,11 @@
   <arg name="max_depth" default="10.0"/>
   <arg name="depth_scale" default="1.0"/>
   <arg name="depth_offset" default="0.0"/>
-  <!-- Optional virtualenv interpreter, e.g. /path/to/venv/bin/python.
-       Catkin scripts otherwise use the Python chosen when building. -->
+  <!-- Optional interpreter override. Otherwise use the active virtualenv or
+       an ancestor workspace's .venv-depth / .venv-depth-cuda environment. -->
   <arg name="python" default=""/>
   <node pkg="bebop_depth_estimation" type="depth_to_cloud.py" name="bebop_depth_estimation"
-        output="screen" required="true" launch-prefix="$(arg python)">
+        output="screen" required="true" launch-prefix="$(find bebop_depth_estimation)/scripts/run_depth_node.sh &quot;$(arg python)&quot;">
     <param name="device" value="$(arg device)"/>
     <param name="model_path" value="$(arg model_path)"/>
     <param name="image_topic" value="$(arg image_topic)"/>
@@ -55,6 +57,8 @@
     <param name="depth_topic" value="$(arg depth_topic)"/>
     <param name="input_size" value="$(arg input_size)"/>
     <param name="num_threads" value="$(arg num_threads)"/>
+    <param name="cpu_affinity" value="$(arg cpu_affinity)"/>
+    <param name="opencv_threads" value="$(arg opencv_threads)"/>
     <param name="max_rate" value="$(arg max_rate)"/>
     <param name="max_age" value="$(arg max_age)"/>
     <param name="tf_timeout" value="$(arg tf_timeout)"/>

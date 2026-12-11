@@ -14,3 +14,7 @@ install(DIRECTORY launch
 install(FILES README.md requirements.txt requirements-cpu.txt
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )
+
+install(PROGRAMS scripts/run_depth_node.sh
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts
+)
